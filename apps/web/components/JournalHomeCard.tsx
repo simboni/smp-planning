@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useState } from "react";
-import { journalApi, type JournalToday } from "@/lib/api";
+import { getUser, journalApi, type JournalToday } from "@/lib/api";
 import { Icons } from "@/components/icons";
 import { useRealtime } from "@/lib/realtime";
 
@@ -18,7 +18,8 @@ export function JournalHomeCard() {
     load();
   }, []);
   useRealtime((e) => {
-    if (e.type === "journal.changed") load();
+    // Only this person's own entry changes the card (state, streak).
+    if (e.type === "journal.changed" && (!e.payload.userId || e.payload.userId === getUser()?.id)) load();
   }, []);
   if (!data || ((!data.isWorkday || data.onLeave) && !data.entry)) return null;
   const posted = data.entry?.status === "posted";

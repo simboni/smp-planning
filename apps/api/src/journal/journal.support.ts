@@ -122,14 +122,22 @@ export function streak(today: string, workdays: number[], posted: Set<string>, l
 
 /** Days in [from, to] the person was on approved leave. */
 export async function leaveDays(client: PoolClient, userId: string, from: string, to: string): Promise<Set<string>> {
+  return (await leaveDaysByUser(client, [userId], from, to)).get(userId) ?? new Set();
+}
+
+/** leaveDays for many people in one query: user id → set of YYYY-MM-DD dates. */
+export async function leaveDaysByUser(client: PoolClient, userIds: string[], from: string, to: string): Promise<Map<string, Set<string>>> {
+  const out = new Map<string, Set<string>>();
+  if (!userIds.length) return out;
   const res = await client.query(
-    `SELECT start_date::text AS s, end_date::text AS e FROM leave_requests
-      WHERE user_id = $1 AND status = 'approved' AND end_date >= $2::date AND start_date <= $3::date`,
-    [userId, from, to],
+    `SELECT user_id, start_date::text AS s, end_date::text AS e FROM leave_requests
+      WHERE user_id = ANY($1::uuid[]) AND status = 'approved' AND end_date >= $2::date AND start_date <= $3::date`,
+    [userIds, from, to],
   );
-  const out = new Set<string>();
   for (const r of res.rows) {
-    for (let d = (r.s as string) < from ? from : (r.s as string); d <= (r.e as string) && d <= to; d = addDays(d, 1)) out.add(d);
+    const set = out.get(r.user_id as string) ?? new Set<string>();
+    out.set(r.user_id as string, set);
+    for (let d = (r.s as string) < from ? from : (r.s as string); d <= (r.e as string) && d <= to; d = addDays(d, 1)) set.add(d);
   }
   return out;
 }
@@ -161,21 +169,25 @@ export async function surfaceJournalNudge(
   userId: string,
   now = new Date(),
 ): Promise<boolean> {
-  const role = await client.query(
-    `SELECT role FROM memberships WHERE user_id = $1 AND status = 'active'`,
-    [userId],
-  );
-  if (!role.rows[0] || role.rows[0].role === "guest") return false;
+  // The app shell polls the inbox, so this runs on every poll: exit on the
+  // cheapest checks first (settings, then one combined lookup), and only
+  // write when a reminder is actually due.
   const s = await loadSettings(client);
   if (!s.reminders) return false;
   const { date, time } = localNow(now, s.timezone);
   if (time < s.reminderTime || !s.workdays.includes(isoWeekday(date))) return false;
-  const posted = await client.query(
-    `SELECT 1 FROM journal_entries WHERE user_id = $1 AND entry_date = $2 AND status = 'posted'`,
-    [userId, date],
+  const state = await client.query(
+    `SELECT EXISTS (SELECT 1 FROM journal_nudges WHERE user_id = $1 AND day = $2::date) AS nudged,
+            (SELECT role FROM memberships WHERE workspace_id = $3 AND user_id = $1 AND status = 'active') AS role,
+            EXISTS (SELECT 1 FROM journal_entries WHERE user_id = $1 AND entry_date = $2::date AND status = 'posted') AS posted,
+            EXISTS (SELECT 1 FROM leave_requests WHERE user_id = $1 AND status = 'approved'
+                     AND start_date <= $2::date AND end_date >= $2::date) AS on_leave`,
+    [userId, date, workspaceId],
   );
-  if (posted.rows[0]) return false;
-  if ((await leaveDays(client, userId, date, date)).size) return false;
+  const st = state.rows[0];
+  // memberships is filtered by workspace_id explicitly: its RLS policy also
+  // admits the caller's own rows in OTHER workspaces (the workspace picker).
+  if (st.nudged || !st.role || st.role === "guest" || st.posted || st.on_leave) return false;
   const claimed = await client.query(
     `INSERT INTO journal_nudges (workspace_id, user_id, day) VALUES ($1, $2, $3)
      ON CONFLICT DO NOTHING RETURNING day`,

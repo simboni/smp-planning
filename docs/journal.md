@@ -92,5 +92,23 @@ What we deliberately avoid:
 - **API:** `apps/api/src/journal/` under `/journal/*`. The reminder is surfaced by
   `surfaceJournalNudge()` when the inbox is listed, so there is no new background job.
 - **Web:** `apps/web/app/(app)/journal/page.tsx` and `components/JournalHomeCard.tsx`.
+- **Indexes:** `db/migrations/0048_journal_indexes.sql` adds `tasks (workspace_id, completed_at)`
+  for the "finished today / this week" lookups.
+- **Performance notes:** under `FORCE ROW LEVEL SECURITY`, a non-leakproof qual such as
+  `(col AT TIME ZONE tz)::date = day` can never be an index condition. The journal therefore
+  computes each local day's UTC bounds first (a `MATERIALIZED` CTE) and compares the raw
+  timestamp with them. The team view finds each person's last plan with one index probe per
+  person, the week view loads everyone's leave in one query, and the inbox nudge checks the
+  settings first and everything else in one combined lookup, so a poll before the reminder
+  time costs one query and a poll after it two.
+- **Memberships:** the `memberships` RLS policy also admits the caller's own rows in their other
+  workspaces (for the workspace picker), so every journal query on it filters `workspace_id`
+  explicitly.
+- **Realtime:** `journal.changed` carries the entry author's `userId`; Home and the Today tab only
+  reload for the caller's own entry, and the app shell only refetches the inbox for the
+  caller's own `notification.new`.
 - **Tests:** `apps/api/test/journal.e2e-spec.ts` covers privacy, task filtering, blockers,
-  reminders, comments, the week rollup and streaks.
+  reminders, comments, the week rollup and streaks. `apps/api/test/journal-hardening.e2e-spec.ts`
+  covers concurrent saves, time-zone boundaries, workdays and leave, suspended members and
+  guests, deleted tasks, comment permissions, cross-workspace isolation, the blocker lifecycle
+  and input validation.

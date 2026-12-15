@@ -17,6 +17,7 @@ import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
   ApiError,
+  getUser,
   getWorkspace,
   journalApi,
   workspacesApi,
@@ -184,7 +185,8 @@ function TodayTab({ teamAllowed, onOpenTeam }: { teamAllowed: boolean; onOpenTea
 
   useRealtime(
     (e) => {
-      if (e.type === "journal.changed" && !dirty && date) load(date);
+      // Today shows only the caller's own entry: ignore everyone else's saves.
+      if (e.type === "journal.changed" && !dirty && date && (!e.payload.userId || e.payload.userId === getUser()?.id)) load(date);
     },
     [dirty, date],
   );

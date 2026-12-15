@@ -21,6 +21,7 @@ import {
   isValidTimeZone,
   isoWeekday,
   leaveDays,
+  leaveDaysByUser,
   loadSettings,
   localNow,
   mondayOf,
@@ -87,6 +88,17 @@ function iso(v: unknown): string | null {
 
 const isAdmin = (role: Role) => role === "owner" || role === "admin";
 
+/** What a viewer may read (see viewerScope). */
+interface Scope {
+  everyone: boolean;
+  headed: Set<string>;
+  canRead: (authorId: string) => boolean;
+  isManagerOf: (authorId: string) => boolean;
+  readsOthers: boolean;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /**
  * Daily Journal (docs/journal.md). One entry per person per day: a shared
  * check-in (done · tomorrow's focus · blockers, linked to tasks) and a
@@ -122,7 +134,7 @@ export class JournalService {
   }
 
   /** The people who hear about a blocker: department heads, else the admins. */
-  private async managersOf(client: PoolClient, authorId: string): Promise<string[]> {
+  private async managersOf(client: PoolClient, workspaceId: string, authorId: string): Promise<string[]> {
     const heads = await client.query(
       `SELECT DISTINCT h.user_id FROM department_members m
          JOIN department_members h ON h.department_id = m.department_id AND h.dept_role = 'head'
@@ -133,16 +145,34 @@ export class JournalService {
     if (heads.rows.length) return heads.rows.map((r) => r.user_id as string);
     const admins = await client.query(
       `SELECT user_id FROM memberships
-        WHERE role IN ('owner', 'admin') AND status = 'active' AND user_id <> $1`,
-      [authorId],
+        WHERE workspace_id = $2 AND role IN ('owner', 'admin') AND status = 'active' AND user_id <> $1`,
+      [authorId, workspaceId],
     );
     return admins.rows.map((r) => r.user_id as string);
   }
 
-  private async viewerScope(client: PoolClient, ctx: Ctx, settings: JournalSettings) {
+  /**
+   * Everyone expected to write: active, non-guest members of THIS workspace.
+   * The workspace filter is explicit because the memberships RLS policy also
+   * admits the caller's own rows in their other workspaces.
+   */
+  private async expectedMembers(client: PoolClient, workspaceId: string) {
+    const res = await client.query(
+      `SELECT u.id, u.full_name, u.avatar_url FROM memberships m JOIN users u ON u.id = m.user_id
+        WHERE m.workspace_id = $1 AND m.status = 'active' AND m.role <> 'guest' ORDER BY u.full_name, u.id`,
+      [workspaceId],
+    );
+    return res.rows;
+  }
+
+  private async viewerScope(client: PoolClient, ctx: Ctx, settings: JournalSettings): Promise<Scope> {
     const headed = await this.headedUserIds(client, ctx.userId);
     const everyone = isAdmin(ctx.role) || (settings.visibility === "workspace" && ctx.role !== "guest");
     return {
+      /** Reads every non-draft entry in the workspace. */
+      everyone,
+      /** The people whose department the viewer heads. */
+      headed,
       canRead: (authorId: string) => authorId === ctx.userId || everyone || headed.has(authorId),
       /** May see a shared mood, and resolve blockers. */
       isManagerOf: (authorId: string) => isAdmin(ctx.role) || headed.has(authorId),
@@ -153,10 +183,16 @@ export class JournalService {
   // --- reading ----------------------------------------------------------------
 
   /** Load entries by id, shaped for this viewer. */
-  private async hydrate(client: PoolClient, ctx: Ctx, ids: string[], settings: JournalSettings): Promise<JournalEntry[]> {
+  private async hydrate(
+    client: PoolClient,
+    ctx: Ctx,
+    ids: string[],
+    settings: JournalSettings,
+    pre: { scope?: Scope; visible?: Set<string> } = {},
+  ): Promise<JournalEntry[]> {
     if (!ids.length) return [];
-    const scope = await this.viewerScope(client, ctx, settings);
-    const visibleSpaces = await this.access.visibleSpaceIds(client, ctx.userId, ctx.role);
+    const scope = pre.scope ?? (await this.viewerScope(client, ctx, settings));
+    const visibleSpaces = pre.visible ?? (await this.access.visibleSpaceIds(client, ctx.userId, ctx.role));
     const rows = await client.query(
       `SELECT e.*, e.entry_date::text AS day,
               u.full_name, u.avatar_url,
@@ -193,12 +229,20 @@ export class JournalService {
          FROM journal_reactions WHERE entry_id = ANY($1::uuid[]) GROUP BY entry_id, emoji`,
       [ids, ctx.userId],
     );
+    // Each entry's local day as a UTC range, computed first (MATERIALIZED):
+    // under FORCE RLS a non-leakproof `AT TIME ZONE` qual can't be an index
+    // condition, but a plain comparison with the computed bounds can. The
+    // per-entry subquery then probes time_entries_user_idx (…, user_id,
+    // started_at) instead of hashing every time entry in the workspace.
     const tracked = await client.query(
-      `SELECT e.id AS entry_id, COALESCE(SUM(t.duration_seconds), 0)::int AS secs
-         FROM journal_entries e
-         LEFT JOIN time_entries t ON t.user_id = e.user_id AND t.ended_at IS NOT NULL
-          AND (t.started_at AT TIME ZONE $2)::date = e.entry_date
-        WHERE e.id = ANY($1::uuid[]) GROUP BY e.id`,
+      `WITH b AS MATERIALIZED (
+         SELECT id, user_id, entry_date::timestamp AT TIME ZONE $2 AS lo, (entry_date + 1)::timestamp AT TIME ZONE $2 AS hi
+           FROM journal_entries WHERE id = ANY($1::uuid[]))
+       SELECT b.id AS entry_id,
+              COALESCE((SELECT SUM(t.duration_seconds) FROM time_entries t
+                         WHERE t.user_id = b.user_id AND t.ended_at IS NOT NULL
+                           AND t.started_at >= b.lo AND t.started_at < b.hi), 0)::int AS secs
+         FROM b`,
       [ids, settings.timezone],
     );
     const trackedBy = new Map(tracked.rows.map((r) => [r.entry_id as string, r.secs as number]));
@@ -257,8 +301,9 @@ export class JournalService {
       const date = dateRaw === undefined || dateRaw === "" ? today : requireDate(dateRaw);
       this.assertWritable(date, today);
       const own = await client.query(`SELECT id FROM journal_entries WHERE user_id = $1 AND entry_date = $2`, [ctx.userId, date]);
-      const [entry] = await this.hydrate(client, ctx, own.rows.map((r) => r.id as string), settings);
-      const suggestions = await this.suggestions(client, ctx, date, settings);
+      const visible = await this.access.visibleSpaceIds(client, ctx.userId, ctx.role);
+      const [entry] = await this.hydrate(client, ctx, own.rows.map((r) => r.id as string), settings, { visible });
+      const suggestions = await this.suggestions(client, ctx, date, settings, visible);
       const from = addDays(today, -400);
       const posted = await client.query(
         `SELECT entry_date::text AS d FROM journal_entries
@@ -285,23 +330,27 @@ export class JournalService {
    * planned tasks that are still open (to carry over). Only tasks in spaces
    * the author can see.
    */
-  private async suggestions(client: PoolClient, ctx: Ctx, date: string, settings: JournalSettings) {
-    const visible = [...(await this.access.visibleSpaceIds(client, ctx.userId, ctx.role))];
+  private async suggestions(client: PoolClient, ctx: Ctx, date: string, settings: JournalSettings, visibleSpaces: Set<string>) {
+    const visible = [...visibleSpaces];
     const tz = settings.timezone;
+    // Local-day bounds are computed in a MATERIALIZED CTE so the range can use
+    // the (workspace_id, completed_at) / (…, started_at) indexes under RLS.
     const completed = await client.query(
-      `SELECT t.id, t.name, l.name AS list_name FROM tasks t
+      `WITH r AS MATERIALIZED (SELECT $2::date::timestamp AT TIME ZONE $3 AS lo, ($2::date + 1)::timestamp AT TIME ZONE $3 AS hi)
+       SELECT t.id, t.name, l.name AS list_name FROM r, tasks t
          JOIN lists l ON l.id = t.list_id
-        WHERE l.space_id = ANY($4::uuid[]) AND t.completed_at IS NOT NULL
-          AND (t.completed_at AT TIME ZONE $3)::date = $2::date
+        WHERE l.space_id = ANY($4::uuid[])
+          AND t.completed_at >= r.lo AND t.completed_at < r.hi
           AND EXISTS (SELECT 1 FROM task_assignees a WHERE a.task_id = t.id AND a.user_id = $1)
         ORDER BY t.completed_at`,
       [ctx.userId, date, tz, visible],
     );
     const worked = await client.query(
-      `SELECT t.id, t.name, l.name AS list_name, SUM(e.duration_seconds)::int AS secs
-         FROM time_entries e JOIN tasks t ON t.id = e.task_id JOIN lists l ON l.id = t.list_id
+      `WITH r AS MATERIALIZED (SELECT $2::date::timestamp AT TIME ZONE $3 AS lo, ($2::date + 1)::timestamp AT TIME ZONE $3 AS hi)
+       SELECT t.id, t.name, l.name AS list_name, SUM(e.duration_seconds)::int AS secs
+         FROM r, time_entries e JOIN tasks t ON t.id = e.task_id JOIN lists l ON l.id = t.list_id
         WHERE e.user_id = $1 AND e.ended_at IS NOT NULL AND l.space_id = ANY($4::uuid[])
-          AND (e.started_at AT TIME ZONE $3)::date = $2::date
+          AND e.started_at >= r.lo AND e.started_at < r.hi
         GROUP BY t.id, t.name, l.name ORDER BY secs DESC`,
       [ctx.userId, date, tz, visible],
     );
@@ -362,7 +411,15 @@ export class JournalService {
         `SELECT id FROM journal_entries WHERE user_id = $1 AND entry_date BETWEEN $2 AND $3`,
         [authorId, from, to],
       );
-      const user = await client.query(`SELECT id, full_name, avatar_url FROM users WHERE id = $1`, [authorId]);
+      // users is a global table: only name someone who is (or was, and wrote
+      // here) part of THIS workspace, so the route can't look up strangers.
+      const user = await client.query(
+        `SELECT u.id, u.full_name, u.avatar_url FROM users u
+          WHERE u.id = $1
+            AND (EXISTS (SELECT 1 FROM memberships m WHERE m.workspace_id = $2 AND m.user_id = u.id)
+                 OR EXISTS (SELECT 1 FROM journal_entries e WHERE e.user_id = u.id))`,
+        [authorId, ctx.workspaceId],
+      );
       if (!user.rows[0]) throw new NotFoundException("Person not found");
       return {
         user: { id: authorId, fullName: user.rows[0].full_name, avatarUrl: user.rows[0].avatar_url ?? null },
@@ -385,11 +442,8 @@ export class JournalService {
       if (!scope.readsOthers) throw new ForbiddenException("Your journal is private to you here; team views are for admins and department heads.");
       const today = localNow(new Date(), settings.timezone).date;
       const date = dateRaw ? requireDate(dateRaw) : today;
-      const members = await client.query(
-        `SELECT u.id, u.full_name, u.avatar_url FROM memberships m JOIN users u ON u.id = m.user_id
-          WHERE m.status = 'active' AND m.role <> 'guest' ORDER BY u.full_name, u.id`,
-      );
-      const people = members.rows.filter((m) => scope.canRead(m.id as string));
+      const members = await this.expectedMembers(client, ctx.workspaceId);
+      const people = members.filter((m) => scope.canRead(m.id as string));
       const ids = people.map((p) => p.id as string);
       const entries = await client.query(
         `SELECT id, user_id, status, mood FROM journal_entries WHERE entry_date = $1 AND user_id = ANY($2::uuid[])`,
@@ -402,18 +456,24 @@ export class JournalService {
       );
       const leaveSet = new Set(onLeave.rows.map((r) => r.user_id as string));
       const postedIds = entries.rows.filter((e) => e.status === "posted").map((e) => e.id as string);
-      const hydrated = await this.hydrate(client, ctx, postedIds, settings);
+      const hydrated = await this.hydrate(client, ctx, postedIds, settings, { scope });
       const byUser = new Map(hydrated.map((e) => [e.user.id, e]));
-      // Yesterday's plan: how many of the planned tasks are now done.
+      // Yesterday's plan: how many of the planned tasks are now done. One
+      // index probe per person for their latest posted entry before `date`
+      // (journal_entries_user_idx), instead of aggregating their whole history.
       const plans = await client.query(
-        `SELECT DISTINCT ON (e.user_id) e.user_id,
+        `SELECT p.user_id,
                 count(jt.task_id) FILTER (WHERE jt.kind = 'planned')::int AS planned,
                 count(jt.task_id) FILTER (WHERE jt.kind = 'planned' AND t.completed_at IS NOT NULL)::int AS done
-           FROM journal_entries e
-           LEFT JOIN journal_entry_tasks jt ON jt.entry_id = e.id
+           FROM unnest($2::uuid[]) AS p(user_id)
+           CROSS JOIN LATERAL (
+             SELECT e.id FROM journal_entries e
+              WHERE e.user_id = p.user_id AND e.status = 'posted' AND e.entry_date < $1
+              ORDER BY e.entry_date DESC LIMIT 1
+           ) last
+           LEFT JOIN journal_entry_tasks jt ON jt.entry_id = last.id
            LEFT JOIN tasks t ON t.id = jt.task_id
-          WHERE e.status = 'posted' AND e.entry_date < $1 AND e.user_id = ANY($2::uuid[])
-          GROUP BY e.user_id, e.entry_date ORDER BY e.user_id, e.entry_date DESC`,
+          GROUP BY p.user_id`,
         [date, ids],
       );
       const planBy = new Map(plans.rows.map((r) => [r.user_id as string, { planned: r.planned as number, done: r.done as number }]));
@@ -450,16 +510,24 @@ export class JournalService {
     });
   }
 
-  /** Open blockers the caller can see, oldest first. */
+  /** Open blockers the caller can see, oldest first (at most 200). */
   async openBlockers(ctx: Ctx) {
     return this.db.withWorkspace(ctx.workspaceId, ctx.userId, async (client) => {
       const settings = await loadSettings(client);
+      const scope = await this.viewerScope(client, ctx, settings);
+      // Narrow to readable authors BEFORE the limit, so a department head
+      // still sees their team's blockers in a workspace with hundreds open.
+      const readable = scope.everyone ? null : [ctx.userId, ...scope.headed];
       const res = await client.query(
         `SELECT id FROM journal_entries
           WHERE status = 'posted' AND blocker_raised_at IS NOT NULL AND blocker_resolved_at IS NULL
-          ORDER BY blocker_raised_at LIMIT 200`,
+            AND ($1::uuid[] IS NULL OR user_id = ANY($1::uuid[]))
+          ORDER BY blocker_raised_at, id LIMIT 200`,
+        [readable],
       );
-      return { entries: await this.hydrate(client, ctx, res.rows.map((r) => r.id as string), settings) };
+      const order = new Map(res.rows.map((r, i) => [r.id as string, i]));
+      const entries = await this.hydrate(client, ctx, [...order.keys()], settings, { scope });
+      return { entries: entries.sort((a, b) => order.get(a.id)! - order.get(b.id)!) };
     });
   }
 
@@ -479,32 +547,32 @@ export class JournalService {
         `SELECT id FROM journal_entries WHERE user_id = $1 AND entry_date BETWEEN $2 AND $3`,
         [ctx.userId, weekStart, weekEnd],
       );
-      const mineEntries = await this.hydrate(client, ctx, ids.rows.map((r) => r.id as string), settings);
-      const visible = [...(await this.access.visibleSpaceIds(client, ctx.userId, ctx.role))];
+      const visibleSpaces = await this.access.visibleSpaceIds(client, ctx.userId, ctx.role);
+      const scope = await this.viewerScope(client, ctx, settings);
+      const mineEntries = await this.hydrate(client, ctx, ids.rows.map((r) => r.id as string), settings, { scope, visible: visibleSpaces });
+      const visible = [...visibleSpaces];
       const finished = await client.query(
-        `SELECT t.id, t.name, l.name AS list_name FROM tasks t JOIN lists l ON l.id = t.list_id
-          WHERE l.space_id = ANY($4::uuid[]) AND t.completed_at IS NOT NULL
-            AND (t.completed_at AT TIME ZONE $5)::date BETWEEN $2 AND $3
+        `WITH r AS MATERIALIZED (SELECT $2::date::timestamp AT TIME ZONE $5 AS lo, ($3::date + 1)::timestamp AT TIME ZONE $5 AS hi)
+         SELECT t.id, t.name, l.name AS list_name FROM r, tasks t JOIN lists l ON l.id = t.list_id
+          WHERE l.space_id = ANY($4::uuid[])
+            AND t.completed_at >= r.lo AND t.completed_at < r.hi
             AND EXISTS (SELECT 1 FROM task_assignees a WHERE a.task_id = t.id AND a.user_id = $1)
           ORDER BY t.completed_at`,
         [ctx.userId, weekStart, weekEnd, visible, settings.timezone],
       );
       const hours = await client.query(
-        `SELECT l.name AS list_name, SUM(e.duration_seconds)::int AS secs
-           FROM time_entries e JOIN tasks t ON t.id = e.task_id JOIN lists l ON l.id = t.list_id
+        `WITH r AS MATERIALIZED (SELECT $2::date::timestamp AT TIME ZONE $5 AS lo, ($3::date + 1)::timestamp AT TIME ZONE $5 AS hi)
+         SELECT l.name AS list_name, SUM(e.duration_seconds)::int AS secs
+           FROM r, time_entries e JOIN tasks t ON t.id = e.task_id JOIN lists l ON l.id = t.list_id
           WHERE e.user_id = $1 AND e.ended_at IS NOT NULL AND l.space_id = ANY($4::uuid[])
-            AND (e.started_at AT TIME ZONE $5)::date BETWEEN $2 AND $3
+            AND e.started_at >= r.lo AND e.started_at < r.hi
           GROUP BY l.name ORDER BY secs DESC`,
         [ctx.userId, weekStart, weekEnd, visible, settings.timezone],
       );
-      const scope = await this.viewerScope(client, ctx, settings);
       let team: { user: UserRef; posted: number; expected: number; openBlockers: number }[] | null = null;
       if (scope.readsOthers) {
-        const members = await client.query(
-          `SELECT u.id, u.full_name, u.avatar_url FROM memberships m JOIN users u ON u.id = m.user_id
-            WHERE m.status = 'active' AND m.role <> 'guest' ORDER BY u.full_name, u.id`,
-        );
-        const people = members.rows.filter((m) => scope.canRead(m.id as string));
+        const members = await this.expectedMembers(client, ctx.workspaceId);
+        const people = members.filter((m) => scope.canRead(m.id as string));
         const counts = await client.query(
           `SELECT user_id, count(*) FILTER (WHERE status = 'posted')::int AS posted,
                   count(*) FILTER (WHERE status = 'posted' AND blocker_raised_at IS NOT NULL AND blocker_resolved_at IS NULL)::int AS open
@@ -513,9 +581,11 @@ export class JournalService {
         );
         const by = new Map(counts.rows.map((r) => [r.user_id as string, r]));
         const lastDay = weekEnd < today ? weekEnd : today;
+        const leaveBy = await leaveDaysByUser(client, people.map((p) => p.id as string), weekStart, weekEnd);
+        const none = new Set<string>();
         team = [];
         for (const p of people) {
-          const leave = await leaveDays(client, p.id as string, weekStart, weekEnd);
+          const leave = leaveBy.get(p.id as string) ?? none;
           let expected = 0;
           for (let d = weekStart; d <= lastDay; d = addDays(d, 1)) {
             if (settings.workdays.includes(isoWeekday(d)) && !leave.has(d)) expected++;
@@ -588,7 +658,7 @@ export class JournalService {
     }
     const idList = (v: unknown, field: string): string[] | undefined => {
       if (v === undefined) return undefined;
-      if (!Array.isArray(v) || v.some((x) => typeof x !== "string") || v.length > 20) throw new BadRequestException(`${field} must be a list of up to 20 task ids`);
+      if (!Array.isArray(v) || v.some((x) => typeof x !== "string" || !UUID_RE.test(x)) || v.length > 20) throw new BadRequestException(`${field} must be a list of up to 20 task ids`);
       return [...new Set(v as string[])];
     };
     const doneIds = idList(body.doneTaskIds, "doneTaskIds");
@@ -597,7 +667,7 @@ export class JournalService {
     const optionalId = (v: unknown, field: string): string | null | undefined => {
       if (v === undefined) return undefined;
       if (v === null || v === "") return null;
-      if (typeof v !== "string" || !/^[0-9a-f-]{36}$/i.test(v)) throw new BadRequestException(`${field} must be an id`);
+      if (typeof v !== "string" || !UUID_RE.test(v)) throw new BadRequestException(`${field} must be an id`);
       return v;
     };
     const blockerTaskId = optionalId(body.blockerTaskId, "blockerTaskId");
@@ -610,31 +680,34 @@ export class JournalService {
       const today = localNow(new Date(), settings.timezone).date;
       this.assertWritable(date, today);
       const visible = await this.access.visibleSpaceIds(client, ctx.userId, ctx.role);
-      const checkTasks = async (ids: string[]) => {
+      const checkTasks = async (all: string[]) => {
+        // The same task may be both done today and tomorrow's focus, or the blocked one.
+        const ids = [...new Set(all)];
         if (!ids.length) return;
         const res = await client.query(`SELECT t.id, l.space_id FROM tasks t JOIN lists l ON l.id = t.list_id WHERE t.id = ANY($1::uuid[])`, [ids]);
         if (res.rows.length !== ids.length || res.rows.some((r) => !visible.has(r.space_id))) throw new BadRequestException("One of the linked tasks was not found.");
       };
       await checkTasks([...(doneIds ?? []), ...(plannedIds ?? []), ...(blockerTaskId ? [blockerTaskId] : [])]);
       if (blockerUserId) {
-        const m = await client.query(`SELECT 1 FROM memberships WHERE user_id = $1 AND status = 'active'`, [blockerUserId]);
+        const m = await client.query(`SELECT 1 FROM memberships WHERE workspace_id = $2 AND user_id = $1 AND status = 'active'`, [blockerUserId, ctx.workspaceId]);
         if (!m.rows[0]) throw new BadRequestException("The person you named is not in this workspace.");
         fields.blocker_user_id = blockerUserId;
       } else if (blockerUserId === null) fields.blocker_user_id = null;
       if (blockerTaskId !== undefined) fields.blocker_task_id = blockerTaskId;
 
+      // Create-if-missing, then lock: two tabs (or a double-click) saving the
+      // same new day at once must not race to INSERT, and the second save
+      // waits for the first and then sees its row.
+      await client.query(
+        `INSERT INTO journal_entries (workspace_id, user_id, entry_date) VALUES ($1, $2, $3)
+         ON CONFLICT (workspace_id, user_id, entry_date) DO NOTHING`,
+        [ctx.workspaceId, ctx.userId, date],
+      );
       const existing = await client.query(
         `SELECT * FROM journal_entries WHERE user_id = $1 AND entry_date = $2 FOR UPDATE`,
         [ctx.userId, date],
       );
-      let row = existing.rows[0];
-      if (!row) {
-        const ins = await client.query(
-          `INSERT INTO journal_entries (workspace_id, user_id, entry_date) VALUES ($1, $2, $3) RETURNING *`,
-          [ctx.workspaceId, ctx.userId, date],
-        );
-        row = ins.rows[0];
-      }
+      const row = existing.rows[0];
       const next = { ...row, ...fields };
       if (post || row.status === "posted") {
         if (!String(next.done).trim() && !String(next.plan).trim() && !String(next.blockers).trim() && !(doneIds ?? []).length) {
@@ -646,15 +719,18 @@ export class JournalService {
         fields.status = "posted";
         fields.posted_at = new Date();
       }
-      // Blockers: raised once when the posted entry first carries one; an
-      // emptied blocker counts as resolved by the author.
+      // Blockers: raised when the posted entry first carries one; an emptied
+      // blocker counts as resolved by the author; a different blocker written
+      // after the last one was resolved is raised again.
       const isPosted = becomingPosted || row.status === "posted";
-      const hasBlocker = String(next.blockers).trim().length > 0;
-      if (isPosted && hasBlocker && !row.blocker_raised_at) {
+      const blockerText = String(next.blockers).trim();
+      const hasBlocker = blockerText.length > 0;
+      const newBlocker = !row.blocker_raised_at || (row.blocker_resolved_at && blockerText !== String(row.blockers).trim());
+      if (isPosted && hasBlocker && newBlocker) {
         fields.blocker_raised_at = new Date();
         fields.blocker_resolved_at = null;
         fields.blocker_resolved_by = null;
-        notify.push(...(await this.managersOf(client, ctx.userId)));
+        notify.push(...(await this.managersOf(client, ctx.workspaceId, ctx.userId)));
         if (next.blocker_user_id && next.blocker_user_id !== ctx.userId) notify.push(next.blocker_user_id as string);
       } else if (!hasBlocker && row.blocker_raised_at && !row.blocker_resolved_at) {
         fields.blocker_resolved_at = new Date();
@@ -670,12 +746,12 @@ export class JournalService {
       const setLinks = async (kind: "done" | "planned", ids: string[] | undefined) => {
         if (ids === undefined) return;
         await client.query(`DELETE FROM journal_entry_tasks WHERE entry_id = $1 AND kind = $2`, [row.id, kind]);
-        for (const [i, id] of ids.entries()) {
-          await client.query(
-            `INSERT INTO journal_entry_tasks (workspace_id, entry_id, task_id, kind, position) VALUES ($1, $2, $3, $4, $5)`,
-            [ctx.workspaceId, row.id, id, kind, i],
-          );
-        }
+        if (!ids.length) return;
+        await client.query(
+          `INSERT INTO journal_entry_tasks (workspace_id, entry_id, task_id, kind, position)
+           SELECT $1, $2, x.id, $3, x.pos - 1 FROM unnest($4::uuid[]) WITH ORDINALITY AS x(id, pos)`,
+          [ctx.workspaceId, row.id, kind, ids],
+        );
       };
       await setLinks("done", doneIds);
       await setLinks("planned", plannedIds);
@@ -704,7 +780,7 @@ export class JournalService {
           data: { date, blocker: !!fields.blocker_raised_at },
         });
       }
-      const [entry] = await this.hydrate(client, ctx, [row.id], settings);
+      const [entry] = await this.hydrate(client, ctx, [row.id], settings, { visible });
       return { entry, recipients };
     });
     this.events.publish(ctx.workspaceId, { type: "journal.changed", payload: { userId: ctx.userId, date } });
@@ -776,27 +852,33 @@ export class JournalService {
   }
 
   async deleteComment(ctx: Ctx, commentId: string) {
-    await this.db.withWorkspace(ctx.workspaceId, ctx.userId, async (client) => {
-      const res = await client.query(`SELECT user_id FROM journal_comments WHERE id = $1`, [commentId]);
+    const authorId = await this.db.withWorkspace(ctx.workspaceId, ctx.userId, async (client) => {
+      const res = await client.query(
+        `SELECT c.user_id, e.user_id AS author_id FROM journal_comments c JOIN journal_entries e ON e.id = c.entry_id WHERE c.id = $1`,
+        [commentId],
+      );
       if (!res.rows[0]) throw new NotFoundException("Comment not found");
       if (res.rows[0].user_id !== ctx.userId && !isAdmin(ctx.role)) throw new ForbiddenException("Only the writer or an admin can delete a comment");
       await client.query(`DELETE FROM journal_comments WHERE id = $1`, [commentId]);
+      return res.rows[0].author_id as string;
     });
-    this.events.publish(ctx.workspaceId, { type: "journal.changed", payload: {} });
+    this.events.publish(ctx.workspaceId, { type: "journal.changed", payload: { userId: authorId } });
   }
 
   /** Toggle a reaction (no notification: kudos, not noise). */
   async react(ctx: Ctx, entryId: string, emoji: unknown) {
     if (!(REACTIONS as readonly unknown[]).includes(emoji)) throw new BadRequestException(`emoji must be one of ${REACTIONS.join(" ")}`);
-    await this.db.withWorkspace(ctx.workspaceId, ctx.userId, async (client) => {
+    const authorId = await this.db.withWorkspace(ctx.workspaceId, ctx.userId, async (client) => {
       const settings = await loadSettings(client);
-      await this.readable(client, ctx, entryId, settings);
+      const e = await this.readable(client, ctx, entryId, settings);
       const del = await client.query(`DELETE FROM journal_reactions WHERE entry_id = $1 AND user_id = $2 AND emoji = $3 RETURNING 1`, [entryId, ctx.userId, emoji]);
       if (!del.rows[0]) {
-        await client.query(`INSERT INTO journal_reactions (workspace_id, entry_id, user_id, emoji) VALUES ($1, $2, $3, $4)`, [ctx.workspaceId, entryId, ctx.userId, emoji]);
+        // ON CONFLICT: a double-tap racing itself must not turn into a 500.
+        await client.query(`INSERT INTO journal_reactions (workspace_id, entry_id, user_id, emoji) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`, [ctx.workspaceId, entryId, ctx.userId, emoji]);
       }
+      return e.user_id as string;
     });
-    this.events.publish(ctx.workspaceId, { type: "journal.changed", payload: {} });
+    this.events.publish(ctx.workspaceId, { type: "journal.changed", payload: { userId: authorId } });
   }
 
   private async readable(client: PoolClient, ctx: Ctx, entryId: string, settings: JournalSettings) {

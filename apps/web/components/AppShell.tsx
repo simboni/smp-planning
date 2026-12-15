@@ -263,7 +263,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   }, []);
 
   useRealtime((e) => {
-    if (e.type === "notification.new") loadNotifications();
+    // The bus is workspace-wide: only refetch for this user's own notifications,
+    // not once per connected client for every notification anyone receives.
+    if (e.type === "notification.new" && (e.payload?.userId ?? getUser()?.id) === getUser()?.id) loadNotifications();
     if (e.type === "presence") loadOnline();
     if (e.type === "chat.message") loadChatUnread();
   }, []);
