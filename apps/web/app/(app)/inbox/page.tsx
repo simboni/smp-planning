@@ -95,6 +95,11 @@ export default function InboxPage() {
 
   const openNotification = (n: AppNotification): void => {
     markRead(n);
+    // Daily Journal reminders, comments and resolved blockers open the journal.
+    if (n.kind === "journal" && !n.taskId) {
+      router.push("/journal");
+      return;
+    }
     if (n.taskId) {
       tasksApi
         .get(n.taskId)

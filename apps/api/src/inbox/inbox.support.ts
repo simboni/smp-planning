@@ -27,7 +27,8 @@ export async function insertNotification(
       | "status"
       | "reminder"
       | "timesheet"
-      | "chat";
+      | "chat"
+      | "journal";
     taskId?: string | null;
     commentId?: string | null;
     actorUserId?: string | null;

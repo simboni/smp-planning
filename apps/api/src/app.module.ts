@@ -26,6 +26,7 @@ import { HierarchyModule } from "./hierarchy/hierarchy.module";
 import { LeaveModule } from "./leave/leave.module";
 import { HomeModule } from "./home/home.module";
 import { InboxModule } from "./inbox/inbox.module";
+import { JournalModule } from "./journal/journal.module";
 import { LimitsModule } from "./limits/limits.module";
 import { PushModule } from "./push/push.module";
 import { SearchModule } from "./search/search.module";
@@ -74,6 +75,7 @@ import { WorkspacesModule } from "./workspaces/workspaces.module";
     ViewsModule,
     CommentsModule,
     InboxModule,
+    JournalModule,
     DocsModule,
     TimeModule,
     GoalsModule,

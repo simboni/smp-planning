@@ -16,6 +16,7 @@ import {
 } from "@/lib/api";
 import { Icons, type IconKey } from "@/components/icons";
 import { useRealtime } from "@/lib/realtime";
+import { JournalHomeCard } from "@/components/JournalHomeCard";
 import { firstName, formatDueDate, timeAgo } from "@/lib/format";
 import { migrateLegacyHomeNote, noteTitle, notesChanged, onNotesChanged } from "@/lib/notes";
 
@@ -385,6 +386,9 @@ export default function DashboardPage() {
           </Link>
         </div>
       </div>
+
+      {/* Daily Journal: today's check-in */}
+      <JournalHomeCard />
 
       {/* onboarding checklist — auto-retires once every step is done */}
       {!allDone && (

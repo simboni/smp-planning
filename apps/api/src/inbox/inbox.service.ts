@@ -12,6 +12,7 @@ import { EventsService } from "../events/events.service";
 import { PushService } from "../push/push.service";
 import { parseDate, requireName } from "../tasks/tasks.support";
 import { insertNotification } from "./inbox.support";
+import { surfaceJournalNudge } from "../journal/journal.support";
 
 interface ActorRef {
   id: string;
@@ -117,6 +118,7 @@ export class InboxService implements OnModuleInit, OnModuleDestroy {
       reminder: "Reminder",
       timesheet: "Timesheet update",
       chat: "New chat message",
+      journal: "Daily journal",
     };
     const body =
       row.message || (row.task_name ? `On “${row.task_name}”` : "Open your inbox");
@@ -126,7 +128,9 @@ export class InboxService implements OnModuleInit, OnModuleDestroy {
       // Comments and mentions open on the task's Comments & activity tab.
       path: row.task_id
         ? `/list?task=${row.task_id}${row.kind === "comment" || row.kind === "mention" ? "&tab=activity" : ""}`
-        : "/inbox",
+        : row.kind === "journal"
+          ? "/journal"
+          : "/inbox",
     });
   }
 
@@ -168,6 +172,8 @@ export class InboxService implements OnModuleInit, OnModuleDestroy {
   ): Promise<{ notifications: NotificationItem[]; unreadCount: number }> {
     return this.db.withWorkspace(workspaceId, userId, async (client) => {
       await this.surfaceDueReminders(client, workspaceId, userId);
+      // The Daily Journal's end-of-day reminder, once a day (journal.support.ts).
+      await surfaceJournalNudge(client, workspaceId, userId);
       const res = await client.query(
         `SELECT n.id, n.kind, n.message, n.task_id, n.comment_id,
                 n.read_at, n.created_at,

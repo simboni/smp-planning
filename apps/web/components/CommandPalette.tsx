@@ -53,6 +53,7 @@ const DESTINATIONS: { label: string; href: string; icon: IconKey; keywords?: str
   { label: "Whiteboards", href: "/whiteboards", icon: "whiteboard", keywords: "canvas draw sticky notes shapes brainstorm visual board" },
   { label: "Forms", href: "/forms", icon: "clipboard", keywords: "form intake request survey submissions" },
   { label: "Timesheet", href: "/timesheet", icon: "clock", keywords: "time tracking hours week entries" },
+  { label: "Daily journal", href: "/journal", icon: "book", keywords: "journal check-in standup daily log done blockers mood diary" },
   { label: "Workload", href: "/workload", icon: "workload", keywords: "capacity team hours planning" },
   { label: "Goals", href: "/goals", icon: "goals", keywords: "okr objectives key results targets" },
   { label: "Portfolios", href: "/portfolios", icon: "briefcase", keywords: "rollup lists projects progress" },

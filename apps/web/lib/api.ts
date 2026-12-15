@@ -2395,6 +2395,138 @@ export interface WorkloadWeek {
   members: WorkloadMember[];
 }
 
+/* ------------------------------------------------------------------ *
+ * Daily Journal — end-of-day check-in (done · focus · blockers) with a
+ * private layer (mood/energy, private note). See docs/journal.md.
+ * ------------------------------------------------------------------ */
+export interface JournalUser { id: string; fullName: string; avatarUrl: string | null }
+export interface JournalTask { id: string; name: string; listId: string; listName: string; completed: boolean; kind: "done" | "planned" }
+export interface JournalSuggestion { id: string; name: string; listName: string; seconds?: number }
+export interface JournalEntry {
+  id: string;
+  user: JournalUser;
+  date: string;
+  status: "draft" | "posted";
+  done: string;
+  plan: string;
+  win: string;
+  blockers: string;
+  blocker: {
+    open: boolean;
+    raisedAt: string | null;
+    resolvedAt: string | null;
+    resolvedBy: JournalUser | null;
+    task: { id: string; name: string } | null;
+    person: JournalUser | null;
+  } | null;
+  mood: number | null;
+  energy: "low" | "ok" | "high" | null;
+  moodShared: boolean;
+  privateNote?: string;
+  tasks: JournalTask[];
+  comments: { id: string; user: JournalUser; body: string; createdAt: string }[];
+  reactions: { emoji: string; count: number; mine: boolean }[];
+  trackedSeconds: number;
+  postedAt: string | null;
+  updatedAt: string;
+  canResolveBlocker: boolean;
+}
+export interface JournalSettings {
+  visibility: "workspace" | "managers";
+  reminderTime: string;
+  reminders: boolean;
+  timezone: string;
+  workdays: number[];
+}
+export interface JournalToday {
+  date: string;
+  today: string;
+  isWorkday: boolean;
+  onLeave: boolean;
+  entry: JournalEntry | null;
+  suggestions: {
+    completed: JournalSuggestion[];
+    worked: JournalSuggestion[];
+    trackedSeconds: number;
+    carryOver: JournalSuggestion[];
+    dueSoon: JournalSuggestion[];
+  };
+  streak: number;
+  settings: JournalSettings;
+}
+export interface JournalTeamRow {
+  user: JournalUser;
+  state: "posted" | "missing" | "on_leave" | "off";
+  entry: JournalEntry | null;
+  blocked: boolean;
+  lastPlan: { planned: number; done: number } | null;
+}
+export interface JournalTeam {
+  date: string;
+  today: string;
+  isWorkday: boolean;
+  counts: { expected: number; posted: number; onLeave: number; blocked: number };
+  mood: { responses: number; average: number | null; distribution: number[] | null; minimum?: number };
+  rows: JournalTeamRow[];
+}
+export interface JournalWeek {
+  weekStart: string;
+  weekEnd: string;
+  mine: {
+    entries: JournalEntry[];
+    wins: { date: string; win: string }[];
+    finishedTasks: { id: string; name: string; listName: string }[];
+    hoursByList: { listName: string; seconds: number }[];
+    openBlockers: number;
+  };
+  team: { user: JournalUser; posted: number; expected: number; openBlockers: number }[] | null;
+}
+export interface JournalSaveBody {
+  done?: string;
+  plan?: string;
+  win?: string;
+  blockers?: string;
+  blockerTaskId?: string | null;
+  blockerUserId?: string | null;
+  mood?: number | null;
+  energy?: "low" | "ok" | "high" | null;
+  moodShared?: boolean;
+  privateNote?: string;
+  doneTaskIds?: string[];
+  plannedTaskIds?: string[];
+  post?: boolean;
+}
+
+export const journalApi = {
+  today: (date?: string) =>
+    api<JournalToday>(`/journal/today${date ? `?date=${encodeURIComponent(date)}` : ""}`, { auth: "access" }),
+  save: (date: string, body: JournalSaveBody) =>
+    api<{ entry: JournalEntry }>(`/journal/entries/${date}`, { method: "PUT", body, auth: "access" }),
+  remove: (date: string) => api<void>(`/journal/entries/${date}`, { method: "DELETE", auth: "access" }),
+  mine: (from?: string, to?: string) =>
+    api<{ from: string; to: string; entries: JournalEntry[] }>(
+      `/journal/me?${new URLSearchParams({ ...(from ? { from } : {}), ...(to ? { to } : {}) })}`,
+      { auth: "access" },
+    ),
+  person: (userId: string) =>
+    api<{ user: JournalUser; entries: JournalEntry[] }>(`/journal/people/${userId}`, { auth: "access" }),
+  team: (date?: string) =>
+    api<JournalTeam>(`/journal/team${date ? `?date=${encodeURIComponent(date)}` : ""}`, { auth: "access" }),
+  blockers: () => api<{ entries: JournalEntry[] }>("/journal/blockers", { auth: "access" }),
+  week: (weekStart?: string) =>
+    api<JournalWeek>(`/journal/week${weekStart ? `?weekStart=${encodeURIComponent(weekStart)}` : ""}`, { auth: "access" }),
+  resolveBlocker: (entryId: string) =>
+    api<{ ok: true }>(`/journal/entries/${entryId}/resolve-blocker`, { method: "POST", auth: "access" }),
+  comment: (entryId: string, body: string) =>
+    api<{ comment: { id: string } }>(`/journal/entries/${entryId}/comments`, { method: "POST", body: { body }, auth: "access" }),
+  deleteComment: (id: string) => api<void>(`/journal/comments/${id}`, { method: "DELETE", auth: "access" }),
+  react: (entryId: string, emoji: string) =>
+    api<{ ok: true }>(`/journal/entries/${entryId}/reactions`, { method: "POST", body: { emoji }, auth: "access" }),
+  settings: () => api<JournalSettings>("/journal/settings", { auth: "access" }),
+  updateSettings: (body: Partial<JournalSettings>) =>
+    api<JournalSettings>("/journal/settings", { method: "PATCH", body, auth: "access" }),
+};
+
 export const timeApi = {
   /* timer ------------------------------------------------------------ */
   /** Start a timer on a task (the server auto-stops any prior one). */

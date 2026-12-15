@@ -96,6 +96,7 @@ const NAV_SECTIONS: { title: string; items: NavItem[] }[] = [
     items: [
       { href: "/dashboard", label: "Home", icon: "home" },
       { href: "/my-work", label: "My Work", icon: "checkCircle" },
+      { href: "/journal", label: "Journal", icon: "book" },
       { href: "/inbox", label: "Inbox", icon: "inbox" },
       { href: "/chat", label: "Chat", icon: "chat" },
     ],

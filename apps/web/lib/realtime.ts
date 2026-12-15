@@ -28,7 +28,8 @@ export type RealtimeEvent =
   | { type: "goal.changed"; payload: { goalId: string } }
   | { type: "board.changed"; payload: { whiteboardId: string } }
   | { type: "mindmap.changed"; payload: { mindmapId: string } }
-  | { type: "chat.message"; payload: { channelId: string } };
+  | { type: "chat.message"; payload: { channelId: string } }
+  | { type: "journal.changed"; payload: { userId?: string; date?: string } };
 
 export type RealtimeHandler = (event: RealtimeEvent) => void;
 
