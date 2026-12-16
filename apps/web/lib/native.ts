@@ -70,7 +70,15 @@ export async function share(opts: {
 
 /** Tactile feedback for key taps; a silent no-op on the web. */
 export async function haptic(kind: "light" | "medium" | "success"): Promise<void> {
-  if (!isNativeApp()) return;
+  if (!isNativeApp()) {
+    // Phone browsers (Android Chrome): a short pulse where supported.
+    try {
+      navigator.vibrate?.(kind === "light" ? 10 : 20);
+    } catch {
+      /* not supported */
+    }
+    return;
+  }
   try {
     const { Haptics, ImpactStyle, NotificationType } = await import(
       "@capacitor/haptics"

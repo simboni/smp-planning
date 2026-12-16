@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { Suspense, useEffect, useState } from "react";
+import { Suspense, useEffect, useRef, useState } from "react";
 import {
   authApi,
   chatApi,
@@ -82,7 +82,37 @@ function isNavActive(item: NavItem, pathname: string): boolean {
 }
 
 // Tabs pinned to the native bottom bar; the rest lives in the Menu sheet.
-const NATIVE_TAB_HREFS = ["/dashboard", "/my-work", "/inbox"];
+/** Phone bottom tabs (the fifth, Browse, opens the sheet). docs/mobile-ui.md */
+const APP_TABS: { href: string; label: string; icon: IconKey }[] = [
+  { href: "/dashboard", label: "Home", icon: "home" },
+  { href: "/my-work", label: "My Work", icon: "checkCircle" },
+  { href: "/inbox", label: "Inbox", icon: "inbox" },
+  { href: "/chat", label: "Chat", icon: "chat" },
+];
+
+/** Long-press on the Create button. */
+const CREATE_ITEMS: { label: string; icon: IconKey; href?: string; action?: "task" | "copilot" }[] = [
+  { label: "Task", icon: "checkCircle", action: "task" },
+  { label: "Journal entry", icon: "book", href: "/journal" },
+  { label: "Note", icon: "note", href: "/notes" },
+  { label: "Doc", icon: "docs", href: "/docs" },
+  { label: "Message", icon: "chat", href: "/chat" },
+  { label: "Leave request", icon: "calendar", href: "/leave" },
+  { label: "Build with Copilot", icon: "sparkles", action: "copilot" },
+];
+
+/** True while the page's own main heading is on screen below the phone app bar. */
+function pageHeadingVisible(): boolean {
+  if (typeof document === "undefined") return false;
+  const h = document.querySelector<HTMLElement>("main .page-head h1, main .list-head h1, main > .page > h1");
+  if (!h) return false;
+  const bar = document.querySelector<HTMLElement>(".app-appbar");
+  const barBottom = bar ? bar.getBoundingClientRect().bottom : 0;
+  return h.getBoundingClientRect().bottom > barBottom;
+}
+
+/** No Create button where it would cover a composer or has nothing to add. */
+const NO_FAB_PATHS = ["/chat", "/inbox", "/settings", "/journal", "/doc", "/whiteboard", "/mindmap", "/form-builder"];
 
 /**
  * The sidebar, organized into functional bundles with headings. The native
@@ -195,6 +225,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   // Native app shell (Capacitor) — layout.tsx sets data-app="native" early.
   const [native, setNative] = useState(false);
   const [sheetOpen, setSheetOpen] = useState(false);
+  const [createOpen, setCreateOpen] = useState(false);
+  // Phone bars slide away while scrolling down or typing (docs/mobile-ui.md).
+  const [barsHidden, setBarsHidden] = useState(false);
+  // The page shows its own large heading at the top; the bar title appears after it scrolls away.
+  const [titleInPage, setTitleInPage] = useState(false);
+  const fabHold = useRef(0);
 
   // Module 13 — total unread chat messages across all channels & DMs.
   const [chatUnread, setChatUnread] = useState(0);
@@ -441,7 +477,52 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     setMenuOpen(false);
     setBellOpen(false);
     setSheetOpen(false);
+    setCreateOpen(false);
+    setBarsHidden(false);
+    // Pages render their heading after data loads: check a few times.
+    const checks = [0, 300, 1200].map((ms) => window.setTimeout(() => setTitleInPage(pageHeadingVisible()), ms));
+    return () => checks.forEach((t) => window.clearTimeout(t));
   }, [pathname]);
+
+  // Hide the phone bars on scroll down, bring them back on scroll up, and
+  // keep them out of the way of the on-screen keyboard.
+  useEffect(() => {
+    const root = document.documentElement;
+    let lastY = window.scrollY;
+    let ticking = false;
+    const onScroll = (): void => {
+      if (ticking) return;
+      ticking = true;
+      requestAnimationFrame(() => {
+        ticking = false;
+        if (root.dataset.shell !== "app" || root.classList.contains("su-typing")) return;
+        const y = window.scrollY;
+        if (Math.abs(y - lastY) < 6) return;
+        setBarsHidden(y > lastY && y > 80);
+        lastY = y;
+        setTitleInPage(pageHeadingVisible());
+      });
+    };
+    const isField = (el: EventTarget | null): boolean =>
+      el instanceof HTMLElement &&
+      (el.matches("input:not([type=checkbox]):not([type=radio]):not([type=button]), textarea, select") || el.isContentEditable);
+    const onFocusIn = (e: FocusEvent): void => {
+      if (isField(e.target)) root.classList.add("su-typing");
+    };
+    const onFocusOut = (): void => {
+      window.setTimeout(() => {
+        if (!isField(document.activeElement)) root.classList.remove("su-typing");
+      }, 60);
+    };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    document.addEventListener("focusin", onFocusIn);
+    document.addEventListener("focusout", onFocusOut);
+    return () => {
+      window.removeEventListener("scroll", onScroll);
+      document.removeEventListener("focusin", onFocusIn);
+      document.removeEventListener("focusout", onFocusOut);
+    };
+  }, []);
 
   // Click-away closes the account menu / notification panel.
   useEffect(() => {
@@ -477,6 +558,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   // Native app bar title: the active primary destination, else the workspace.
   const currentNav = PRIMARY_NAV.find((i) => isNavActive(i, pathname));
   const pageLabel = currentNav?.label ?? workspace?.name ?? "StackUp";
+  const showFab = !NO_FAB_PATHS.some((p) => pathname === p || pathname.startsWith(`${p}/`));
   // Tab title from the sidebar item, unless the page names itself (L12).
   useEffect(() => {
     if (pageTitleClaimed()) return;
@@ -812,188 +894,233 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
         </header>
 
-        {/* ---- Native app chrome: pull-to-refresh + compact top app bar (Capacitor only) ---- */}
+        {/* ---- Phone app shell (data-shell="app": phones + the installed app). docs/mobile-ui.md ----
+            Top bar: workspace, title, Search, Copilot, account. Bottom tabs: Home · My Work ·
+            Inbox · Chat · Browse. One floating Create button (tap: new task; long-press: more).
+            Both bars slide away while scrolling down and while typing. */}
         <PullToRefresh />
-        <header className="app-appbar app-only">
+        <header className={`app-appbar app-only${barsHidden ? " su-away" : ""}${titleInPage && !sheetOpen ? " su-title-hidden" : ""}`}>
+          <button
+            type="button"
+            className="app-ws"
+            aria-label={`Workspace: ${workspace?.name ?? "StackUp"}. Switch workspace`}
+            style={{ background: wsColor }}
+            onClick={() => router.push("/select")}
+          >
+            {workspace ? initials(workspace.name) : "•"}
+          </button>
           <span className="app-appbar-title">{pageLabel}</span>
           <span className="app-appbar-tools">
-            <button
-              type="button"
-              className="icon-btn"
-              aria-label="Search"
-              onClick={() => setPaletteOpen(true)}
-            >
+            <button type="button" className="icon-btn" aria-label="Search" onClick={() => setPaletteOpen(true)}>
               {Icons.search}
             </button>
             <button
               type="button"
               className="icon-btn icon-btn-ai"
               aria-label="StackUp Copilot"
-              title="StackUp Copilot"
               onClick={() => setBuilderOpen(true)}
             >
               {Icons.sparkles}
             </button>
-            <Link href="/guide" className="icon-btn" aria-label="Guide & help" title="Guide & help">
-              {Icons.help}
-            </Link>
-            <div className="bell-wrap">
-              <button
-                type="button"
-                className="icon-btn bell-btn"
-                aria-label={
-                  unreadCount > 0
-                    ? `Notifications — ${unreadCount} unread`
-                    : "Notifications"
-                }
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setBellOpen((v) => !v);
-                }}
-              >
-                {Icons.bell}
-                {unreadCount > 0 && (
-                  <span className="bell-badge">{unreadCount > 99 ? "99+" : unreadCount}</span>
-                )}
-              </button>
-              {bellOpen && bellPanel}
-            </div>
             {accountButton}
           </span>
         </header>
 
         <main>{children}</main>
 
-        {/* ---- Native app chrome: bottom tab bar (Capacitor only) ---- */}
-        <nav className="app-tabbar app-only" aria-label="Primary">
-          <Link
-            href="/dashboard"
-            className={`app-tab${isNavActive(PRIMARY_NAV[0], pathname) ? " active" : ""}`}
-          >
-            {Icons.home}
-            <span>Home</span>
-          </Link>
-          <Link
-            href="/my-work"
-            className={`app-tab${isNavActive(PRIMARY_NAV[1], pathname) ? " active" : ""}`}
-          >
-            {Icons.checkCircle}
-            <span>Tasks</span>
-          </Link>
+        {timer && (
+          <div className={`app-timerbar app-only${barsHidden ? " su-away" : ""}`} role="status">
+            <span className="timer-chip-dot" aria-hidden="true" />
+            <button
+              type="button"
+              className="app-timerbar-name"
+              onClick={() => router.push(`/list?id=${timer.task.listId}&task=${timer.task.id}`)}
+            >
+              {timer.task.name}
+            </button>
+            <span className="app-timerbar-time">{formatTimer(elapsedSeconds(timer.entry.startedAt))}</span>
+            <button type="button" className="app-timerbar-stop" aria-label="Stop timer" disabled={stoppingTimer} onClick={stopTimer}>
+              {Icons.stop}
+            </button>
+          </div>
+        )}
+
+        {showFab && !sheetOpen && (
           <button
             type="button"
-            className="app-tab-new"
-            aria-label="New task"
+            className={`app-fab app-only${barsHidden ? " su-away" : ""}${timer ? " lifted" : ""}`}
+            aria-label="Create: tap for a new task, hold for more"
+            onPointerDown={() => {
+              fabHold.current = window.setTimeout(() => {
+                fabHold.current = -1;
+                void haptic("medium");
+                setCreateOpen(true);
+              }, 450);
+            }}
+            onPointerUp={() => {
+              if (fabHold.current > 0) window.clearTimeout(fabHold.current);
+            }}
+            onPointerLeave={() => {
+              if (fabHold.current > 0) window.clearTimeout(fabHold.current);
+            }}
+            onContextMenu={(e) => e.preventDefault()}
             onClick={() => {
+              if (fabHold.current === -1) {
+                fabHold.current = 0;
+                return;
+              }
               void haptic("light");
               setNewTaskOpen(true);
             }}
           >
             {Icons.plus}
           </button>
-          <Link
-            href="/inbox"
-            className={`app-tab${isNavActive(PRIMARY_NAV[2], pathname) ? " active" : ""}`}
-          >
-            {Icons.inbox}
-            <span>Inbox</span>
-            {unreadCount > 0 && (
-              <span className="app-tab-badge">{unreadCount > 99 ? "99+" : unreadCount}</span>
-            )}
-          </Link>
+        )}
+
+        <nav className={`app-tabbar app-only${barsHidden ? " su-away" : ""}`} aria-label="Primary">
+          {APP_TABS.map((t) => {
+            const active = !sheetOpen && isNavActive({ href: t.href, label: t.label, icon: t.icon }, pathname);
+            const badge = t.href === "/inbox" ? unreadCount : t.href === "/chat" ? chatUnread : 0;
+            return (
+              <Link key={t.href} href={t.href} className={`app-tab${active ? " active" : ""}`} aria-current={active ? "page" : undefined}>
+                <span className="app-tab-ic">{Icons[t.icon]}</span>
+                <span>{t.label}</span>
+                {badge > 0 && <span className="app-tab-badge">{badge > 99 ? "99+" : badge}</span>}
+              </Link>
+            );
+          })}
           <button
             type="button"
             className={`app-tab${sheetOpen ? " active" : ""}`}
+            aria-expanded={sheetOpen}
             onClick={() => setSheetOpen((v) => !v)}
           >
-            {Icons.more}
-            <span>Menu</span>
+            <span className="app-tab-ic">{Icons.spaces}</span>
+            <span>Browse</span>
           </button>
         </nav>
 
-        {/* ---- Native app chrome: full-screen Menu sheet ---- */}
+        {/* ---- Create sheet (long-press on +) ---- */}
+        {createOpen && (
+          <div className="app-create app-only" role="dialog" aria-label="Create" onClick={() => setCreateOpen(false)}>
+            <div className="app-create-card" onClick={(e) => e.stopPropagation()}>
+              <div className="app-create-grip" aria-hidden="true" />
+              <div className="app-create-title">Create</div>
+              <div className="app-create-grid">
+                {CREATE_ITEMS.map((c) => (
+                  <button
+                    key={c.label}
+                    type="button"
+                    className="app-create-item"
+                    onClick={() => {
+                      setCreateOpen(false);
+                      if (c.href) router.push(c.href);
+                      else if (c.action === "task") setNewTaskOpen(true);
+                      else if (c.action === "copilot") setBuilderOpen(true);
+                    }}
+                  >
+                    <span className="app-create-ic">{Icons[c.icon]}</span>
+                    {c.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ---- Browse: favourites, spaces and every other module (replaces the drawer) ---- */}
         {sheetOpen && (
-          <div className="app-sheet app-only" role="dialog" aria-label="Menu">
+          <div className="app-sheet app-only" role="dialog" aria-label="Browse">
             <div className="app-sheet-head">
-              <span className="app-sheet-title">Menu</span>
-              <button
-                type="button"
-                className="icon-btn"
-                aria-label="Close menu"
-                onClick={() => setSheetOpen(false)}
-              >
+              <span className="app-sheet-title">Browse</span>
+              <button type="button" className="icon-btn" aria-label="Close" onClick={() => setSheetOpen(false)}>
                 {Icons.close}
               </button>
             </div>
+            <button
+              type="button"
+              className="app-sheet-search"
+              onClick={() => {
+                setSheetOpen(false);
+                setPaletteOpen(true);
+              }}
+            >
+              {Icons.search}
+              <span>Search tasks, docs, people…</span>
+            </button>
             <div className="app-sheet-list">
+              <div className="app-sheet-tree" onClick={(e) => {
+                // Following a link inside the tree closes Browse.
+                if ((e.target as HTMLElement).closest("a")) setSheetOpen(false);
+              }}>
+                <Suspense fallback={null}>
+                  <FavoritesNav />
+                </Suspense>
+                <Suspense fallback={null}>
+                  <HierarchyTree />
+                </Suspense>
+              </div>
               {visibleSections.map((section) => {
-                // Pinned tabs live in the bottom bar; Settings has its own
-                // dedicated entry below alongside theme/sign-out.
                 const items = section.items.filter(
-                  (i) =>
-                    !NATIVE_TAB_HREFS.includes(i.href) && i.href !== "/settings",
+                  (i) => !APP_TABS.some((t) => t.href === i.href) && i.href !== "/settings",
                 );
                 if (items.length === 0) return null;
                 return (
                   <div key={section.title} className="app-sheet-section">
                     <div className="app-sheet-heading">{section.title}</div>
-                    {items.map((item) => (
-                      <Link
-                        key={item.href}
-                        href={item.href}
-                        className={`app-sheet-link${isNavActive(item, pathname) ? " active" : ""}`}
-                        onClick={() => setSheetOpen(false)}
-                      >
-                        {Icons[item.icon]}
-                        {item.label}
-                        {item.href === "/chat" && chatUnread > 0 && (
-                          <span className="nav-badge">
-                            {chatUnread > 99 ? "99+" : chatUnread}
-                          </span>
-                        )}
-                      </Link>
-                    ))}
+                    <div className="app-grid">
+                      {items.map((item) => (
+                        <Link
+                          key={item.href}
+                          href={item.href}
+                          className={`app-grid-item${isNavActive(item, pathname) ? " active" : ""}`}
+                          onClick={() => setSheetOpen(false)}
+                        >
+                          <span className="app-grid-ic">{Icons[item.icon]}</span>
+                          <span className="app-grid-label">{item.label}</span>
+                        </Link>
+                      ))}
+                    </div>
                   </div>
                 );
               })}
-              <button
-                type="button"
-                className="app-sheet-link"
-                onClick={() => {
-                  setSheetOpen(false);
-                  router.push("/select");
-                }}
-              >
-                {Icons.switch}
-                Switch workspace
-              </button>
-              <button type="button" className="app-sheet-link" onClick={cycleTheme}>
-                {theme === "system"
-                  ? Icons.monitor
-                  : theme === "light"
-                    ? Icons.sun
-                    : Icons.moon}
-                Theme: {theme === "system" ? "System" : theme === "light" ? "Light" : "Dark"}
-              </button>
-              <Link
-                href="/settings"
-                className="app-sheet-link"
-                onClick={() => setSheetOpen(false)}
-              >
-                {Icons.settings}
-                Settings
-              </Link>
-              <button
-                type="button"
-                className="app-sheet-link danger"
-                onClick={() => {
-                  setSheetOpen(false);
-                  signOut();
-                }}
-              >
-                {Icons.signout}
-                Sign out
-              </button>
+              <div className="app-sheet-section">
+                <div className="app-sheet-heading">You</div>
+                <Link href="/settings" className="app-sheet-link" onClick={() => setSheetOpen(false)}>
+                  {Icons.settings}
+                  Settings
+                </Link>
+                <button type="button" className="app-sheet-link" onClick={cycleTheme}>
+                  {theme === "system" ? Icons.monitor : theme === "light" ? Icons.sun : Icons.moon}
+                  Theme: {theme === "system" ? "System" : theme === "light" ? "Light" : "Dark"}
+                </button>
+                <Link href="/guide" className="app-sheet-link" onClick={() => setSheetOpen(false)}>
+                  {Icons.help}
+                  Guide &amp; help
+                </Link>
+                <button
+                  type="button"
+                  className="app-sheet-link"
+                  onClick={() => {
+                    setSheetOpen(false);
+                    router.push("/select");
+                  }}
+                >
+                  {Icons.switch}
+                  Switch workspace
+                </button>
+                <button
+                  type="button"
+                  className="app-sheet-link danger"
+                  onClick={() => {
+                    setSheetOpen(false);
+                    signOut();
+                  }}
+                >
+                  {Icons.signout}
+                  Sign out
+                </button>
+              </div>
             </div>
           </div>
         )}

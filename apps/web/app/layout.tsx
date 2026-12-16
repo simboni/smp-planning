@@ -41,7 +41,13 @@ export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
   viewportFit: "cover",
-  themeColor: "#7B68EE",
+  // The on-screen keyboard shrinks the page instead of covering inputs (Android Chrome).
+  interactiveWidget: "resizes-content",
+  // Browser chrome matches the app surface in each theme.
+  themeColor: [
+    { media: "(prefers-color-scheme: light)", color: "#ffffff" },
+    { media: "(prefers-color-scheme: dark)", color: "#0e0f14" },
+  ],
 };
 
 export default function RootLayout({
@@ -59,12 +65,13 @@ export default function RootLayout({
               "(function(){try{var t=localStorage.getItem('stackup.theme');if(t==='dark'||t==='light'){document.documentElement.setAttribute('data-theme',t);}}catch(e){}})();",
           }}
         />
-        {/* Mark the document early when running inside the Capacitor shell so
-            CSS can swap the desktop chrome for the mobile app shell. */}
+        {/* Mark the document before first paint: data-app="native" inside the
+            Capacitor shell, and data-shell="app" there AND on phone-sized
+            screens, so CSS swaps the desktop chrome for the mobile app shell. */}
         <script
           dangerouslySetInnerHTML={{
             __html:
-              "(function(){try{if(window.Capacitor&&window.Capacitor.isNativePlatform&&window.Capacitor.isNativePlatform()){document.documentElement.setAttribute('data-app','native');}}catch(e){}})();",
+              "(function(){try{var d=document.documentElement;var n=!!(window.Capacitor&&window.Capacitor.isNativePlatform&&window.Capacitor.isNativePlatform());if(n){d.setAttribute('data-app','native');}var m=window.matchMedia('(max-width: 760px), (max-height: 500px) and (pointer: coarse)');var s=function(){d.setAttribute('data-shell',n||m.matches?'app':'web');};s();if(m.addEventListener){m.addEventListener('change',s);}}catch(e){}})();",
           }}
         />
         {children}
